@@ -244,6 +244,11 @@ func (w *Workflow) Resume(
 				if state.completed[succ.node.Name()] {
 					continue
 				}
+				// Every handoff sees the same complete set of join inputs.
+				// The first activation stays busy until s.run processes it.
+				if _, isJoin := succ.node.(*JoinNode); isJoin && s.isBusy(succ.node.Name()) {
+					continue
+				}
 				s.scheduleNode(succ.node, succ.input, succ.triggeredBy, succ.branch)
 				scheduled++
 			}

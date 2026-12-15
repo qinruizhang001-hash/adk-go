@@ -229,6 +229,57 @@ func TestWorkflowAgent_Resume_FanOut(t *testing.T) {
 	}
 }
 
+func TestWorkflowAgent_Resume_JoinAfterParallelHandoffs(t *testing.T) {
+	ask := func(name string) workflow.Node {
+		return newHitlNode(name, func(ctx agent.Context, _ any, yield func(*session.Event, error) bool) {
+			yield(workflow.NewRequestInputEvent(ctx, session.RequestInput{InterruptID: name}), nil)
+		})
+	}
+	left, right := ask("left"), ask("right")
+	join := workflow.NewJoinNode("join")
+
+	// Unlike the join, a regular successor gets one activation per reply.
+	var mu sync.Mutex
+	audits := map[string]int{}
+	audit := workflow.NewFunctionNode("audit", func(_ agent.Context, answer string) (any, error) {
+		mu.Lock()
+		audits[answer]++
+		mu.Unlock()
+		return nil, nil
+	}, workflow.NodeConfig{})
+
+	var calls atomic.Int32
+	publish := workflow.NewFunctionNode("publish", func(_ agent.Context, answers map[string]any) (any, error) {
+		calls.Add(1)
+		if !maps.Equal(answers, map[string]any{"left": "yes", "right": "no"}) {
+			t.Error("join did not pass both answers to publish")
+		}
+		return nil, nil
+	}, workflow.NodeConfig{})
+	a := makeAgent(t, []workflow.Edge{
+		{From: workflow.Start, To: left},
+		{From: workflow.Start, To: right},
+		{From: left, To: join},
+		{From: right, To: join},
+		{From: left, To: audit, Route: workflow.Default},
+		{From: right, To: audit, Route: workflow.Default},
+		{From: join, To: publish},
+	})
+	sess := newFakeSession()
+	runFreshTurn(t, sess, a, "draft")
+
+	// Both replies arrive in one turn, so both handoffs see a ready join.
+	msg := resumeMessage("left", "yes")
+	msg.Parts = append(msg.Parts, resumeMessage("right", "no").Parts...)
+	drainAgent(t, sess, a.Run(newMockCtx(sess, a, msg)), nil)
+	if got := calls.Load(); got != 1 {
+		t.Errorf("publish calls = %d, want 1", got)
+	}
+	if !maps.Equal(audits, map[string]int{"yes": 1, "no": 1}) {
+		t.Error("audit did not receive each answer exactly once")
+	}
+}
+
 // TestWorkflowAgent_FreshTurn_NotMistakenForResume verifies the
 // detectResume guard: a fresh user message that happens to have
 // no FunctionResponse part does NOT trip the resume path even if
